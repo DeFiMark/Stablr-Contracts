@@ -91,9 +91,9 @@ interface IBeefyVault {
 
 contract StablrStrategy {
 
-    address public immutable vault;
-    address public immutable want;       // 0xCfA3Ef56d303AE4fAabA0592388F19d7C3399FB4 - eUSD
-    address public immutable beefyVault; // 0x0C14589F416301C44D772Cf06bCdb1109d3aE7bf - Beefy eUSD Vault
+    address public vault;
+    address public immutable want;       // 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 - USDC
+    address public immutable beefyVault; // 0xf779fBa773b28472749c071C5185e99014850406 - Beefy USDC Vault
 
     string public name;
     string public symbol;
@@ -108,14 +108,25 @@ contract StablrStrategy {
     event Withdrawal(address indexed user, uint256 shares, uint256 assetsWithdrawn);
     event Transfer(address indexed from, address indexed to, uint256 value);
     event Deprecated(bool isDeprecated);
+    event VaultSet(address indexed vault);
 
-    constructor(address _vault, address _beefyVault) {
-        vault = _vault;
+    modifier onlyVault() {
+        require(msg.sender == vault, "Only vault can call this function");
+        _;
+    }
+
+    constructor(address _beefyVault) {
+        vault = msg.sender;
         beefyVault = _beefyVault;
         want = address(IBeefyVault(_beefyVault).want());
         name = string.concat("Stablr ", IERC20(want).name());
         symbol = string.concat("stablr-", IERC20(want).symbol());
         decimals = IERC20(want).decimals();
+    }
+
+    function setVault(address _vault) external onlyVault {
+        vault = _vault;
+        emit VaultSet(_vault);
     }
     
     function balanceOf(address _owner) public view returns (uint256) {
@@ -138,8 +149,7 @@ contract StablrStrategy {
      * @notice Withdraw all assets from the vault and credit the holders
      * @dev Only the vault can call this function. Useful for when strategies are being replaced or migrated.
      */
-    function withdrawAllAndCreditHolders() external {
-        require(msg.sender == vault, "Only vault can withdraw all");
+    function withdrawAllAndCreditHolders() external onlyVault {
         IBeefyVault(beefyVault).withdrawAll();
         isDeprecated = true;
         emit Deprecated(true);
@@ -204,7 +214,7 @@ contract StablrStrategy {
         emit Transfer(address(0), user, shares);
     }
 
-    function withdraw(address user, uint256 _shares, address to) external {
+    function withdraw(address user, uint256 _shares, address to) external returns (uint256 assetsWithdrawn) {
         if (user != msg.sender) {
             require(msg.sender == vault, "Only vault can withdraw for other users");
         }
@@ -230,7 +240,7 @@ contract StablrStrategy {
         require(wantBalanceAfter > wantBalanceBefore, "Withdrawal failed");
 
         // determine how many assets were withdrawn
-        uint256 assetsWithdrawn = wantBalanceAfter - wantBalanceBefore;
+        assetsWithdrawn = wantBalanceAfter - wantBalanceBefore;
 
         // transfer the assets to the user OR swap for USDC
         IERC20(want).transfer(to, assetsWithdrawn);

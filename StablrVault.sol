@@ -511,29 +511,23 @@ interface IStrategy {
     function valueOfShares(uint256 _shares) external view returns (uint256);
     function isDeprecated() external view returns (bool);
     function withdrawAllAndCreditHolders() external;
-    function withdraw(address user, uint256 _shares, address to) external;
+    function withdraw(address user, uint256 _shares, address to) external returns (uint256 assetsWithdrawn);
     function want() external view returns (address);
-}
-
-interface IStrategySwapper {
-    function swap(address _strategy, uint256 _amount) external returns (uint256 amountReceived);
 }
 
 contract StablrVault is Ownable {
 
     EnumerableSet.AddressSet private strategies;
 
-    mapping ( address => address ) public strategySwapper;
-
     address public immutable valueToken;
 
-    event StrategySwapperSet(address indexed strategy, address indexed strategySwapper);
     event StrategyAdded(address indexed strategy);
     event StrategyRemoved(address indexed strategy);
     event Deposit(address indexed strategy, address indexed user, uint256 amountValueToken, uint256 amountWant, bytes data);
+    event Withdraw(address indexed strategy, address indexed user, uint256 amountWant, uint256 amountValueToken);
 
     constructor(address _valueToken) {
-        valueToken = _valueToken;
+        valueToken = _valueToken; // 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913
     }
 
     function viewStrategies() external view returns (address[] memory) {
@@ -545,55 +539,120 @@ contract StablrVault is Ownable {
         emit StrategyAdded(_strategy);
     }
 
-    function addStrategyWithSwapper(address _strategy, address _strategySwapper) external onlyOwner {
-        EnumerableSet.add(strategies, _strategy);
-        strategySwapper[_strategy] = _strategySwapper;
-        emit StrategyAdded(_strategy);
-        emit StrategySwapperSet(_strategy, _strategySwapper);
-    }
-
     function removeStrategy(address _strategy) external onlyOwner {
         require(EnumerableSet.contains(strategies, _strategy), "Strategy not found");
         EnumerableSet.remove(strategies, _strategy);
         emit StrategyRemoved(_strategy);
     }
 
-    function setStrategySwapper(address _strategy, address _strategySwapper) external onlyOwner {
-        strategySwapper[_strategy] = _strategySwapper;
-        emit StrategySwapperSet(_strategy, _strategySwapper);
+    function deprecateStrategy(address _strategy) external onlyOwner {
+        require(EnumerableSet.contains(strategies, _strategy), "Strategy not found");
+        IStrategy(_strategy).withdrawAllAndCreditHolders();
     }
 
-    function deposit(address _strategy, uint256 _amount, bytes calldata _data) external {
+    function deposit(address _strategy, uint256 _amount, bytes calldata _StrategyData, address _swapper, bytes calldata _swapData) external {
         require(EnumerableSet.contains(strategies, _strategy), "Strategy not found");
 
         address want = IStrategy(_strategy).want();
         require(want != address(0), "Strategy has no want");
-        
-        // TODO: Change. We always receive USDC and then swap to the want token based on the strategySwapper.
+        require(_amount > 0, "Amount must be greater than 0");
         require(IERC20(valueToken).balanceOf(msg.sender) >= _amount, "Insufficient balance");
         require(IERC20(valueToken).allowance(msg.sender, address(this)) >= _amount, "Insufficient allowance");
         require(IERC20(valueToken).transferFrom(msg.sender, address(this), _amount), "Transfer failed");
 
         uint256 amountReceived = _amount;
-        if (strategySwapper[_strategy] != address(0)) {
-            IERC20(valueToken).approve(strategySwapper[_strategy], _amount);
-            amountReceived = IStrategySwapper(strategySwapper[_strategy]).swap(_strategy, _amount);
-        } else {
-            amountReceived = _amount;
+
+        if (want != valueToken) {
+            require(_swapper != address(0), "Swapper must be set");
+            require(_swapData.length > 0, "Swap data must be set");
+            IERC20(valueToken).approve(_swapper, _amount);
+            (bool s,) = _swapper.call(_swapData);
+            require(s, "Swap failed");
+            amountReceived = IERC20(want).balanceOf(address(this));
+            require(amountReceived > 0, "Swap failed");
         }
 
         IERC20(want).approve(_strategy, amountReceived);
-        IStrategy(_strategy).deposit(msg.sender, amountReceived, _data);
+        IStrategy(_strategy).deposit(msg.sender, amountReceived, _StrategyData);
 
-        emit Deposit(_strategy, msg.sender, _amount, amountReceived, _data);
+        emit Deposit(_strategy, msg.sender, _amount, amountReceived, _StrategyData);
     }
 
-    function withdraw(address _strategy, uint256 _shares, address to, bytes calldata _data) external {
+    function withdraw(address _strategy, uint256 _shares, address _swapper, bytes calldata _swapData) external {
         require(EnumerableSet.contains(strategies, _strategy), "Strategy not found");
-        // TODO: Implement reverse swap for the want token to the value token.
-        IStrategy(_strategy).withdraw(msg.sender, _shares, to);
-        // deconstruct data into params for this and if its desired
-        (address recipient, uint256 amount) = abi.decode(_data, (address, uint256));
+        uint256 wantReceived;
+        uint256 valueTokenReceived;
+
+        address want = IStrategy(_strategy).want();
+        if (want != valueToken) {
+            require(_swapper != address(0), "Swapper must be set");
+            require(_swapData.length > 0, "Swap data must be set");
+            wantReceived = IStrategy(_strategy).withdraw(msg.sender, _shares, address(this));
+            IERC20(want).approve(_swapper, wantReceived);
+            (bool s,) = _swapper.call(_swapData);
+            require(s, "Swap failed");
+            valueTokenReceived = IERC20(valueToken).balanceOf(address(this));
+            require(valueTokenReceived > 0, "Swap failed");
+            IERC20(valueToken).transfer(msg.sender, valueTokenReceived);
+        } else {
+            wantReceived = IStrategy(_strategy).withdraw(msg.sender, _shares, msg.sender);
+            valueTokenReceived = wantReceived;
+        }
+        emit Withdraw(_strategy, msg.sender, wantReceived, valueTokenReceived);
+    }
+    
+    function simulateWithdraw(address _strategy, uint256 _shares, address user) external {
+        require(EnumerableSet.contains(strategies, _strategy), "Strategy not found");
+
+        uint256 wantReceived = IStrategy(_strategy).withdraw(user, _shares, user);
+        string memory wantReceivedStr = uint2str(wantReceived);
+        revert(wantReceivedStr);
     }
 
+    function simulateWithdrawAndSwap(address _strategy, uint256 _shares, address _swapper, bytes calldata _swapData, address user) external {
+        require(EnumerableSet.contains(strategies, _strategy), "Strategy not found");
+
+        uint256 wantReceived;
+        uint256 valueTokenReceived;
+
+        address want = IStrategy(_strategy).want();
+        if (want != valueToken) {
+            wantReceived = IStrategy(_strategy).withdraw(user, _shares, address(this));
+            IERC20(want).approve(_swapper, wantReceived);
+            (bool s,) = _swapper.call(_swapData);
+            require(s, "Swap failed");
+            valueTokenReceived = IERC20(valueToken).balanceOf(address(this));
+            require(valueTokenReceived > 0, "Swap failed");
+        } else {
+            wantReceived = IStrategy(_strategy).withdraw(user, _shares, user);
+            valueTokenReceived = wantReceived;
+        }
+
+        string memory wantReceivedStr = uint2str(wantReceived);
+        string memory valueTokenReceivedStr = uint2str(valueTokenReceived);
+        string memory result = string.concat(wantReceivedStr, ":", valueTokenReceivedStr);
+        revert(result);
+    }
+
+    function uint2str(uint _i) internal pure returns (string memory _uintAsString) {
+        if (_i == 0) {
+            return "0";
+        }
+        uint j = _i;
+        uint len;
+        while (j != 0) {
+            len++;
+            j /= 10;
+        }
+        bytes memory bstr = new bytes(len);
+        uint k = len;
+        while (_i != 0) {
+            k = k-1;
+            uint8 temp = (48 + uint8(_i - _i / 10 * 10));
+            bytes1 b1 = bytes1(temp);
+            bstr[k] = b1;
+            _i /= 10;
+        }
+        return string(bstr);
+    }
 }
