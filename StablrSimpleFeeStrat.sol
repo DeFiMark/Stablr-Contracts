@@ -240,18 +240,12 @@ contract StablrStrategy {
 
     /// @notice Total WANT backing wrapper shares (includes idle WANT + beefy position).
     function totalAssets() public view returns (uint256) {
-        uint256 idle = IERC20(want).balanceOf(address(this));
         uint256 beefyShares = shareBalanceInStrategy();
-        if (beefyShares == 0) return idle;
+        if (beefyShares == 0) return 0;
 
         uint256 ppfs = getPricePerFullShare(); // 1e18
         uint256 inBeefy = ( beefyShares * ppfs ) / 1e18;
-        return idle + inBeefy;
-    }
-
-    // Keep these around for your existing external usage:
-    function totalSupplyInStrategy() external view returns (uint256) {
-        return totalAssets();
+        return inBeefy;
     }
 
     function valueOfShares(uint256 _shares) public view returns (uint256) {
@@ -269,7 +263,7 @@ contract StablrStrategy {
         return IBeefyVault(strategy).balanceOf(address(this));
     }
 
-    function wantBalanceInStrategy() public view returns (uint256) {
+    function wantBalanceInStrategy() external view returns (uint256) {
         // same as totalAssets, but kept for interface parity
         return totalAssets();
     }
@@ -443,7 +437,7 @@ contract StablrStrategy {
 
         // compute shares to mint based on pre-deposit pool
         uint256 sharesToMint;
-        uint256 A_before = totalAssets() - amountReceived; // safe: amount is now idle in contract
+        uint256 A_before = totalAssets();
         uint256 S_before = totalShares;
 
         if (S_before == 0 || A_before == 0) {
@@ -478,16 +472,16 @@ contract StablrStrategy {
         }
     }
 
-    function withdrawAll() external returns (uint256 assetsWithdrawn) {
+    function withdrawAll(address to) external returns (uint256 assetsWithdrawn) {
         require(userShares[msg.sender] > 0, 'No Shares');
-        return withdraw(userShares[msg.sender]);
+        return withdraw(userShares[msg.sender], to);
     }
 
     /**
      * @notice Burn wrapper shares and withdraw proportional underlying from Beefy.
      * @dev Withdrawal is net of fees already crystallized via share minting.
      */
-    function withdraw(uint256 _shares) public returns (uint256 assetsWithdrawn) {
+    function withdraw(uint256 _shares, address to) public returns (uint256 assetsWithdrawn) {
         require(!isDeprecated, "Deprecated");
         require(_shares > 0, "shares=0");
         require(userShares[msg.sender] >= _shares, "Insufficient shares");
@@ -523,7 +517,7 @@ contract StablrStrategy {
         assetsWithdrawn = wantBalAfter - wantBalBefore;
 
         // transfer to user
-        require(IERC20(want).transfer(msg.sender, assetsWithdrawn), "transfer failed");
+        require(IERC20(want).transfer(to, assetsWithdrawn), "transfer failed");
 
         unchecked { userWithdrawalsWANT[msg.sender] += assetsWithdrawn; }
 
