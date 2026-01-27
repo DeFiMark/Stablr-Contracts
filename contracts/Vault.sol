@@ -6,12 +6,23 @@ contract Vault {
     event StrategyAdded(address indexed strategy);
     event StrategyRemoved(address indexed strategy);
     event ReferrerSet(address indexed depositor, address indexed referrer);
-    event ReferralFeeEarned(address indexed depositor, address indexed referrer, uint256 amount);
+    event OwnerSet(address indexed owner);
 
     address[] public strategies;
     mapping ( address => bool ) public isStrategy;
 
     mapping ( address => address ) public referredBy;
+
+    address public owner;
+
+    constructor() {
+        owner = msg.sender;
+    }
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only owner can call this function");
+        _;
+    }
 
     modifier onlyStrategy() {
         require(isStrategy[msg.sender], "Strategy not added");
@@ -29,24 +40,19 @@ contract Vault {
         }
     }
 
-    function referrerFeeTaken(address depositor, address referrer, uint256 amount) external onlyStrategy {
-        if (referrer == address(0) || depositor == address(0) || referrer == depositor) {
-            return;
-        }
-
-        if (referredBy[depositor] == referrer) {
-            emit ReferralFeeEarned(depositor, referrer, amount);
-        }
+    function setOwner(address _owner) external onlyOwner {
+        owner = _owner;
+        emit OwnerSet(_owner);
     }
 
-    function addStrategy(address _strategy) external {
+    function addStrategy(address _strategy) external onlyOwner {
         require(!isStrategy[_strategy], "Strategy already added");
         isStrategy[_strategy] = true;
         strategies.push(_strategy);
         emit StrategyAdded(_strategy);
     }
 
-    function removeStrategy(address _strategy) external {
+    function removeStrategy(address _strategy) external onlyOwner {
         require(isStrategy[_strategy], "Strategy not added");
         isStrategy[_strategy] = false;
         for (uint256 i = 0; i < strategies.length; i++) {

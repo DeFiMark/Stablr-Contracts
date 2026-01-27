@@ -118,9 +118,15 @@ interface IBeefyVault {
     function totalSupply() external view returns (uint256);
 }
 
+interface IVault {
+    function setReferralInfo(address depositor, address referrer) external;
+    function referredBy(address depositor) external view returns (address);
+}
+
 contract StablrStrategy is ReentrancyGuard {
 
     address public vault;
+    address public owner;
     address public immutable want;       // 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 - USDC
     address public immutable strategy;   // 0xf779fBa773b28472749c071C5185e99014850406 - Beefy USDC Vault
 
@@ -143,54 +149,73 @@ contract StablrStrategy is ReentrancyGuard {
     // Percent of fee going to vault
     uint256 public feePercentageForFeeTo = 50;
 
+    // Percentage of fee going to referrer (if any)
+    uint256 public referrerFeePercentage = 50;
+
     // Precision
     uint256 public constant precision = 10 ** 18;
+
+    // maps a user to the one who referred them
+    mapping ( address => address ) public referredBy;
 
     event Deposit(address indexed user, uint256 amount, uint256 shares);
     event Withdrawal(address indexed user, uint256 shares, uint256 assetsWithdrawn);
     event Transfer(address indexed from, address indexed to, uint256 value);
     event Deprecated(bool isDeprecated);
     event VaultSet(address indexed vault);
+    event ReferralFeeTaken(address indexed ref, address indexed depositor, uint256 fees);
+    event OwnerSet(address indexed owner);
 
-    modifier onlyVault() {
-        require(msg.sender == vault, "Only vault can call this function");
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only vault can call this function");
         _;
     }
 
-    constructor(address _strategy) {
-        vault = msg.sender;
+    constructor(address _strategy, address _vault) {
+        owner = msg.sender;
+        vault = _vault;
         strategy = _strategy;
         want = address(IBeefyVault(_strategy).want());
         name = string.concat("Stablr ", IERC20(want).name());
         symbol = string.concat("stablr-", IERC20(want).symbol());
     }
 
-    function setVault(address _vault) external onlyVault {
+    function setVault(address _vault) external onlyOwner {
         vault = _vault;
         emit VaultSet(_vault);
+    }
+
+    function setOwner(address _owner) external onlyOwner {
+        owner = _owner;
+        emit OwnerSet(_owner);
     }
 
     /**
      * @notice Withdraw all assets from the vault and credit the holders
      * @dev Only the vault can call this function. Useful for when strategies are being replaced or migrated.
      */
-    function withdrawAllAndCreditHolders() external onlyVault {
+    function withdrawAllAndCreditHolders() external onlyOwner {
         IBeefyVault(strategy).withdrawAll();
         isDeprecated = true;
         emit Deprecated(true);
     }
 
-    function setFeePercentageForFeeTo(uint256 _feePercentageForFeeTo) external onlyVault {
+    function setFeePercentageForFeeTo(uint256 _feePercentageForFeeTo) external onlyOwner {
         require(_feePercentageForFeeTo <= 75, "Fee percentage for fee to must be less than or equal to 75");
         feePercentageForFeeTo = _feePercentageForFeeTo;
     }
 
-    function setMintFee(uint256 _mintFee) external onlyVault {
+    function setReferrerFeePercentage(uint256 _referrerFeePercentage) external onlyOwner {
+        require(_referrerFeePercentage <= 100, "Referrer fee percentage must be less than or equal to 100");
+        referrerFeePercentage = _referrerFeePercentage;
+    }
+
+    function setMintFee(uint256 _mintFee) external onlyOwner {
         require(_mintFee >= 99000 && _mintFee <= feeDenominator, "Mint fee must be less than or equal to 1%");
         mintFee = _mintFee;
     }
 
-    function setSellFee(uint256 _sellFee) external onlyVault {
+    function setSellFee(uint256 _sellFee) external onlyOwner {
         require(_sellFee >= 99000 && _sellFee <= feeDenominator, "Sell fee must be less than or equal to 1%");
         sellFee = _sellFee;
     }
@@ -252,7 +277,7 @@ contract StablrStrategy is ReentrancyGuard {
         emit Transfer(user, address(0), shares);
     }
 
-    function deposit(address user, uint256 _amount) external nonReentrant {
+    function deposit(address user, uint256 _amount, address ref) external nonReentrant {
         require(!isDeprecated, "Strategy is deprecated");
         require(_amount > 0, "Invalid amount");
         require(user != address(0), "Invalid user");
@@ -285,7 +310,7 @@ contract StablrStrategy is ReentrancyGuard {
             : balanceBefore;
 
         // Handle Minting
-        _mintTo(user, strategySharesMinted, relevantBacking, amountReceived);
+        _mintTo(user, strategySharesMinted, relevantBacking, amountReceived, ref);
     }
 
     /** Handles Minting Logic To Create New Stablr Shares */
@@ -293,7 +318,8 @@ contract StablrStrategy is ReentrancyGuard {
         address recipient,
         uint256 received,
         uint256 totalBacking,
-        uint256 wantAmount
+        uint256 wantAmount,
+        address ref
     ) internal returns (uint256) {
 
         // tokens to mint
@@ -319,7 +345,7 @@ contract StablrStrategy is ReentrancyGuard {
 
         // apply fee to tax taken
         if (hasFee && nTokensToMintNoTax > nTokensToMint) {
-            _takeFee(nTokensToMintNoTax - nTokensToMint);
+            _takeFee(nTokensToMintNoTax - nTokensToMint, ref);
         }
 
         return nTokensToMint;
@@ -339,7 +365,7 @@ contract StablrStrategy is ReentrancyGuard {
 
         // Take Fee
         uint fee = _shares - sharesToWithdraw;
-        _takeFee(fee);
+        _takeFee(fee, address(0));
 
         // deduct the shares from the user
         unchecked {
@@ -395,16 +421,51 @@ contract StablrStrategy is ReentrancyGuard {
     }
 
     /** Takes Fee */
-    function _takeFee(uint mFee) internal {
+    function _takeFee(uint mFee, address ref) internal {
         // send percentage to fee recipient
         uint256 fee = ( mFee * feePercentageForFeeTo ) / 100;
 
-        if (fee > 0) {
-            unchecked {
-                userShares[vault] += fee;
-                totalShares += fee;
+        // split fee for protocol and ref
+        uint256 protocolFee;
+        uint256 refFee;
+        address savedRef = IVault(vault).referredBy(msg.sender);
+
+        if (savedRef == address(0)) {
+            if (ref != address(0) && ref != msg.sender) {
+                // set ref info
+                IVault(vault).setReferralInfo(msg.sender, ref);
+
+                // update saved ref
+                savedRef = ref;
+
+                // determine ref fee
+                refFee = ( fee * referrerFeePercentage ) / 100;
+                protocolFee = fee - refFee;
+            } else {
+                protocolFee = fee;
+                refFee = 0;
             }
-            emit Transfer(address(0), vault, fee);
+        } else {
+            // user already has a ref, credit him
+            refFee = ( fee * referrerFeePercentage ) / 100;
+            protocolFee = fee - refFee;
+        }
+
+        if (refFee > 0 && savedRef != address(0)) {
+            unchecked {
+                userShares[savedRef] += refFee;
+                totalShares += refFee;
+            }
+            emit Transfer(address(0), savedRef, refFee);
+            emit ReferralFeeTaken(savedRef, msg.sender, refFee);
+        }
+        
+        if (protocolFee > 0) {
+            unchecked {
+                userShares[owner] += protocolFee;
+                totalShares += protocolFee;
+            }
+            emit Transfer(address(0), owner, protocolFee);
         }
     }
 
